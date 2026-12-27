@@ -6674,8 +6674,8 @@ struct PendingCommit {
     /// sends again when it hears nothing). Any other commit lands once queued, whoever is left to hear it: a hook's
     /// session end gives up waiting long before a slow commit lands, and counts on it landing.
     leave_if_gone: bool,
-    /// When its episodes arrived, where a delete of their source since then takes them ([`Store::commit_arrived`]).
-    arrived: Option<Arrival>,
+    /// What must hold of the ledger it lands on for it to be committed.
+    given: Option<Given>,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -6688,8 +6688,28 @@ struct PendingCommit {
     marks: Option<crate::phases::For>,
 }
 
-/// A commit of a batch that says when it arrived: its id, its namespace, its episodes' sources and when.
-type Arrived<'a> = (&'a str, String, Vec<&'a str>, &'a Arrival);
+/// What must hold of the ledger a commit lands on for it to be committed.
+#[derive(Clone)]
+enum Given {
+    /// None of its sources was deleted since it arrived ([`Store::commit_arrived`]).
+    Arrived(Arrival),
+    /// No commit this state doesn't hold wrote an episode it writes, or a version of a document it writes one of
+    /// ([`Store::change_acls_recorded`]).
+    Unchanged(Arc<Vis>),
+}
+
+impl Given {
+    /// What a commit left out because it no longer holds is told.
+    fn left_out(&self) -> String {
+        match self {
+            Given::Arrived(_) => DeletedSince.to_string(),
+            Given::Unchanged(_) => ChangedSince.to_string(),
+        }
+    }
+}
+
+/// A commit of a batch that holds only on a condition: its id, its namespace, its episodes and what must hold.
+type Conditional<'a> = (&'a str, String, &'a [Episode], &'a Given);
 
 #[derive(Default)]
 struct Group {
@@ -8617,7 +8637,7 @@ impl Store {
         arrived: &Arrival,
     ) -> Result<Option<String>> {
         episode_types::check_stored(episodes)?;
-        let arrived = Some(arrived.clone());
+        let arrived = Some(Given::Arrived(arrived.clone()));
         let committed = self
             .commit_shared_full(
                 scope,
@@ -9364,7 +9384,7 @@ impl Store {
         closures: &[Closure],
         adds: Option<&schema::Schema>,
         leave_if_gone: bool,
-        arrived: Option<Arrival>,
+        given: Option<Given>,
     ) -> Result<String> {
         let episodes: &[Episode] = &shared;
         // The work that wrote a record made it: a job later run for the record (its extraction) links its trace
@@ -9437,7 +9457,7 @@ impl Store {
                 caller: crate::loads::caller(),
                 request: crate::loads::is_request(),
                 leave_if_gone,
-                arrived,
+                given,
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -9460,6 +9480,8 @@ impl Store {
                     governance::OwnerApprovalRequired.into()
                 } else if e == DeletedSince.to_string() {
                     DeletedSince.into()
+                } else if e == ChangedSince.to_string() {
+                    ChangedSince.into()
                 } else {
                     retry::heard(anyhow::anyhow!(e))
                 }
@@ -9976,10 +9998,10 @@ impl Store {
             // ledger row names. So one that may have landed is made again too, though alone in its batch: whatever
             // landed of it is read by no one.
             let mut ids = ids;
-            // One whose source was deleted since it arrived is left out of the ledger, and the others land.
-            let hear = |id: &String, late: &HashSet<String>| match late.contains(id) {
-                true => Err(DeletedSince.to_string()),
-                false => Ok(()),
+            // One whose condition no longer holds ([`Given`]) is left out of the ledger, and the others land.
+            let hear = |p: &PendingCommit, id: &String, late: &HashSet<String>| match &p.given {
+                Some(g) if late.contains(id) => Err(g.left_out()),
+                _ => Ok(()),
             };
             let results: Vec<std::result::Result<(), String>> = match &result {
                 Err(e)
@@ -10007,16 +10029,18 @@ impl Store {
                             )
                             .await
                             .map_err(|e| format!("{e:#}"))
-                            .and_then(|late| hear(id, &late)),
+                            .and_then(|late| hear(p, id, &late)),
                         );
                     }
                     each
                 }
-                Ok(late) => ids.iter().map(|id| hear(id, late)).collect(),
+                Ok(late) => (batch.iter().zip(&ids))
+                    .map(|(p, id)| hear(p, id, late))
+                    .collect(),
                 Err(e) => vec![Err(e.clone()); batch.len()],
             };
             // A commit refused for its own content (it needs owner approval: extraction then holds it for the
-            // owners), or because its source was deleted since it arrived, isn't the store failing to commit: it isn't
+            // owners), or because its condition no longer holds, isn't the store failing to commit: it isn't
             // counted as a failure.
             let failed = results
                 .iter()
@@ -10024,6 +10048,7 @@ impl Store {
                     r.as_ref().is_err_and(|e| {
                         !governance::OwnerApprovalRequired::is_message(e)
                             && *e != DeletedSince.to_string()
+                            && *e != ChangedSince.to_string()
                     })
                 })
                 .count();
@@ -10107,32 +10132,27 @@ impl Store {
             })
             .collect();
         let at = Instant::now();
-        let arrived: Vec<Arrived> = batch
+        let given: Vec<Conditional> = batch
             .iter()
             .zip(ids)
             .filter_map(|(p, id)| {
-                let sources = p.episodes.iter().map(|e| e.source.as_str()).collect();
-                Some((
-                    id.as_str(),
-                    p.scope.namespace(),
-                    sources,
-                    p.arrived.as_ref()?,
-                ))
+                let must = p.given.as_ref()?;
+                Some((id.as_str(), p.scope.namespace(), &p.episodes[..], must))
             })
             .collect();
-        let r = self.append_ledger_rows(&entries, &arrived).await;
+        let r = self.append_ledger_rows(&entries, &given).await;
         took.ledger = at.elapsed();
         r
     }
 
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
     /// (scope, branch)'s rows form a chain: the first names the current heads, each next one
-    /// the previous row. Of those that say when they `arrived`, one whose source was deleted since is left out: no
-    /// ledger row names it, so no one reads its rows. Returns the ids of those.
+    /// the previous row. Of those `given` on a condition, one it no longer holds for is left out: no ledger row names it,
+    /// so no one reads its rows. Returns the ids of those.
     async fn append_ledger_rows(
         &self,
         entries: &[(&str, String, &str, &str, &Scope)],
-        arrived: &[Arrived<'_>],
+        given: &[Conditional<'_>],
     ) -> Result<HashSet<String>> {
         let started = Instant::now();
         let (all, mut late) = (entries, HashSet::new());
@@ -10164,19 +10184,52 @@ impl Store {
                 }
             }
             steps.ledgers += at.elapsed();
-            // A delete's rows are written before its ledger row, so those read now hold every delete these ledgers
-            // name; one that lands after them moves the ledger, and this append is made again.
-            let mut moved: Vec<&str> = arrived.iter().map(|a| a.1.as_str()).collect();
+            // A commit's rows are written before its ledger row, so those read now hold all that these ledgers name;
+            // a commit that lands after them moves the ledger, and this append is made again.
+            let mut moved: Vec<&str> = given.iter().map(|g| g.1.as_str()).collect();
             moved.sort();
             moved.dedup();
             moved.retain(|ns| looked.get(ns) != Some(&ledgers[ns].fingerprint()));
             for ns in moved {
-                let rows = self.side_rows_now(ns, RETRACTIONS).await?;
-                let its = || arrived.iter().filter(|a| a.1 == ns);
-                let of: HashSet<&str> = its().flat_map(|a| a.2.iter().copied()).collect();
-                let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
-                for (id, _, sources, at) in its() {
-                    if sources.iter().any(|s| at.before(s, last.get(*s).copied())) {
+                let its = || given.iter().filter(|g| g.1 == ns);
+                let arrived: Vec<(&str, Vec<&str>, &Arrival)> = its()
+                    .filter_map(|(id, _, eps, must)| match must {
+                        Given::Arrived(at) => {
+                            Some((*id, eps.iter().map(|e| e.source.as_str()).collect(), at))
+                        }
+                        Given::Unchanged(_) => None,
+                    })
+                    .collect();
+                if !arrived.is_empty() {
+                    let rows = self.side_rows_now(ns, RETRACTIONS).await?;
+                    let of: HashSet<&str> = arrived.iter().flat_map(|a| a.1.clone()).collect();
+                    let last = last_deletes(&deletes_in(&rows, |s| of.contains(s)), &ledgers[ns]);
+                    for (id, sources, at) in arrived {
+                        if sources.iter().any(|s| at.before(s, last.get(*s).copied())) {
+                            late.insert(id.to_string());
+                        }
+                    }
+                }
+                for (id, _, episodes, must) in its() {
+                    let Given::Unchanged(read) = must else {
+                        continue;
+                    };
+                    let mut since: HashSet<&str> = HashSet::new();
+                    let main = ledgers[ns].main_visible();
+                    since.extend(main.iter().map(String::as_str));
+                    since.retain(|c| !read.committed.contains(*c));
+                    // Those before it in this batch, whose rows are written too.
+                    let before = all.iter().take_while(|e| e.0 != *id);
+                    since.extend(
+                        before
+                            .filter(|e| e.1 == ns && !late.contains(e.0))
+                            .map(|e| e.0),
+                    );
+                    if since.is_empty() {
+                        continue;
+                    }
+                    let rows = self.side_rows_now(ns, EPISODES).await?;
+                    if written_by(&rows, &since, episodes) {
                         late.insert(id.to_string());
                     }
                 }
@@ -15514,26 +15567,71 @@ impl Store {
         acl: &[String],
     ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
-        self.change_acl_where(scope, actor, targets, acl, &|_| true, &[])
+        self.change_acl_where(scope, actor, targets, acl, &|_| true)
             .await
     }
 
-    /// [`Store::change_acl_or_hold`] with `records` (new episodes that say who made the change: a review of it) in
-    /// the same commit, so that no reader ever finds the change without its record, nor the record without the
-    /// change. Both land or neither does: nothing is written when no episode the targets name needs the new ACL,
-    /// nor when the change waits for owners (every episode is then held as it was, none changed). At most a commit's
-    /// worth of episodes (500).
-    pub async fn change_acl_or_hold_recorded(
+    /// Gives many episodes an ACL each in one commit, with a new episode for each that says who made the change (a
+    /// review of it), so that no reader ever finds a change without its record, nor the record without the change. Only
+    /// those whose ACL is still what the caller read ([`AclChange::from`]) change: any other stays as it is, its record
+    /// unwritten. Nothing written meanwhile is written over: when what it changes, or the document a record is a version
+    /// of, is written by another commit first, on any server, none of this lands ([`ChangedSince`]), to be read and
+    /// decided again. Nor does any when one of them waits for owners ([`governance::OwnerApprovalRequired`]). The ids of
+    /// those it changed. At most a commit's worth of episodes (500).
+    pub async fn change_acls_recorded(
         &self,
         scope: &Scope,
         actor: &str,
-        targets: &[AclTarget],
-        acl: &[String],
-        records: &[Episode],
-    ) -> Result<(usize, Vec<Episode>)> {
+        changes: &[AclChange],
+    ) -> Result<Vec<String>> {
         let _losing = Losing::of(scope.namespace());
-        self.change_acl_where(scope, actor, targets, acl, &|_| true, records)
-            .await
+        let ns = scope.namespace();
+        anyhow::ensure!(changes.len() <= 500, "more changes than one commit holds");
+        {
+            let mut sent = self.sent_here.lock().unwrap();
+            for c in changes {
+                sent.rows.remove(&(ns.clone(), c.id.clone()));
+            }
+        }
+        let vis = self.fresh_visibility(scope, MAIN).await?;
+        let episodes = self.rows(&ns, EPISODES).await?;
+        let (rows, seen) = (episodes.rows.clone(), vis.clone());
+        let mut now = crate::cpu::run(move || newest_episodes(&rows, &seen)).await;
+        let (mut todo, mut records) = (vec![], vec![]);
+        for c in changes {
+            anyhow::ensure!(!c.to.is_empty(), "an episode needs at least one ACL entry");
+            let Some(e) = now.remove(&c.id).filter(|e| e.acl == c.from) else {
+                continue;
+            };
+            let e = under(e, &c.to);
+            // Its record ranks as it does: past the record of what it replaces.
+            records.push(Episode {
+                recorded_at: e.recorded_at,
+                ..c.record.clone()
+            });
+            todo.push(e);
+        }
+        if todo.is_empty() {
+            return Ok(vec![]);
+        }
+        let ids = todo.iter().map(|e| e.episode_id.clone()).collect();
+        let mut eps = with_bodies(&episodes.table, &todo).await?;
+        eps.extend(records);
+        let given = Some(Given::Unchanged(vis));
+        self.commit_shared_full(
+            scope,
+            MAIN,
+            actor,
+            eps.into(),
+            &[],
+            &[],
+            &[],
+            None,
+            false,
+            given,
+        )
+        .await?;
+        Ok(ids)
     }
 
     /// Takes the records of the engine's queues ([`ENGINE_QUEUES`]) that `targets` name off their queue once done:
@@ -15550,14 +15648,7 @@ impl Store {
     ) -> Result<usize> {
         let queued = |e: &Episode| queued_record(e.document.as_deref(), &e.acl);
         let (changed, held) = self
-            .change_acl_where(
-                scope,
-                actor,
-                targets,
-                &[FORGOTTEN.to_string()],
-                &queued,
-                &[],
-            )
+            .change_acl_where(scope, actor, targets, &[FORGOTTEN.to_string()], &queued)
             .await?;
         // Given to no one, nothing waits for an owner's approval: one that did is no queued record.
         anyhow::ensure!(
@@ -15570,8 +15661,7 @@ impl Store {
 
     /// [`Store::change_acl_or_hold`] of the episodes `targets` name that `keep` passes (as they are now), counting
     /// no loss: the caller counts the loss of what it takes away ([`Losing`]), or takes away nothing a reader
-    /// reads ([`Store::settle_queued`]). `records`: committed with the change, in its one commit
-    /// ([`Store::change_acl_or_hold_recorded`]).
+    /// reads ([`Store::settle_queued`]).
     async fn change_acl_where(
         &self,
         scope: &Scope,
@@ -15579,7 +15669,6 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
         keep: &(dyn Fn(&Episode) -> bool + Sync),
-        records: &[Episode],
     ) -> Result<(usize, Vec<Episode>)> {
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
@@ -15625,56 +15714,21 @@ impl Store {
                     .collect::<BTreeSet<_>>()
                     != want
             })
-            .map(|e| Episode {
-                acl: acl.to_vec(),
-                // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
-                // that lost to a "newer" broad row would leave the episode exposed.
-                recorded_at: Some(now_micros().max(e.recorded_at.unwrap_or(i64::MIN) + 1)),
-                ..e
-            })
+            .map(|e| under(e, acl))
             .collect();
         todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
-        // The records go in the change's one commit: never with a part of it.
-        anyhow::ensure!(
-            records.is_empty() || todo.len() <= 500,
-            "{} episodes change: more than one commit holds, with what records them",
-            todo.len()
-        );
         let table = self.rows(&ns, EPISODES).await?.table;
         let mut changed = 0;
         let mut held: Vec<Episode> = Vec::new();
         for chunk in todo.chunks(500) {
-            // Owned inputs per future, as in `write_episodes`: keeps the future `Send` for every lifetime.
-            let reads: Vec<_> = chunk
-                .iter()
-                .map(|e| {
-                    let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
-                    async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
-                })
-                .collect();
-            let bodies: Vec<Result<Vec<u8>>> =
-                futures::stream::iter(reads).buffered(32).collect().await;
-            let mut eps = Vec::with_capacity(chunk.len());
-            for (e, body) in chunk.iter().zip(bodies) {
-                eps.push(Episode {
-                    body: body.with_context(|| format!("read body of episode {}", e.episode_id))?,
-                    ..e.clone()
-                });
-            }
-            let n = eps.len();
-            eps.extend(records.iter().cloned());
+            let eps = with_bodies(&table, chunk).await?;
             // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
             // every write was typed must still be re-ACL'd).
             match self
                 .commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
                 .await
             {
-                Ok(_) => changed += n,
-                // With records, all of it waits: a part changed would go without them, or they without the rest.
-                Err(e) if governance::OwnerApprovalRequired::refused(&e) && !records.is_empty() => {
-                    eps.truncate(n);
-                    held.extend(eps);
-                }
+                Ok(_) => changed += eps.len(),
                 // Some of them would let others read what an entity's owners must first approve
                 // (`governance::private_episodes`): those wait, and the rest (a revocation among them) can't.
                 Err(e) if governance::OwnerApprovalRequired::refused(&e) => {
@@ -17310,6 +17364,38 @@ impl Arrival {
     }
 }
 
+/// `e` under `acl`, as a change of its ACL writes it.
+fn under(e: Episode, acl: &[String]) -> Episode {
+    Episode {
+        acl: acl.to_vec(),
+        // Rank past the row this replaces even if its writer's clock ran ahead of ours: a change
+        // that lost to a "newer" broad row would leave the episode exposed.
+        recorded_at: Some(now_micros().max(e.recorded_at.unwrap_or(i64::MIN) + 1)),
+        ..e
+    }
+}
+
+/// `episodes` with their bodies, read from `table`'s storage.
+async fn with_bodies(table: &Table, episodes: &[Episode]) -> Result<Vec<Episode>> {
+    // Owned inputs per future, as in `write_episodes`: keeps the future `Send` for every lifetime.
+    let reads: Vec<_> = episodes
+        .iter()
+        .map(|e| {
+            let (io, path) = (table.file_io().clone(), body_path(table, &e.episode_id));
+            async move { Ok::<_, anyhow::Error>(io.new_input(path)?.read().await?.to_vec()) }
+        })
+        .collect();
+    let bodies: Vec<Result<Vec<u8>>> = futures::stream::iter(reads).buffered(32).collect().await;
+    let mut out = Vec::with_capacity(episodes.len());
+    for (e, body) in episodes.iter().zip(bodies) {
+        out.push(Episode {
+            body: body.with_context(|| format!("read body of episode {}", e.episode_id))?,
+            ..e.clone()
+        });
+    }
+    Ok(out)
+}
+
 /// What was to be committed had arrived before a delete of its source that has landed since ([`Arrival`]).
 #[derive(Debug)]
 struct DeletedSince;
@@ -17321,6 +17407,48 @@ impl std::fmt::Display for DeletedSince {
 }
 
 impl std::error::Error for DeletedSince {}
+
+/// What a commit was to change was changed by another since it was read ([`Store::change_acls_recorded`]).
+#[derive(Debug)]
+pub struct ChangedSince;
+
+impl std::fmt::Display for ChangedSince {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what it changes was changed since it was read: not committed")
+    }
+}
+
+impl std::error::Error for ChangedSince {}
+
+/// One episode [`Store::change_acls_recorded`] gives another ACL.
+#[derive(Clone, Debug)]
+pub struct AclChange {
+    pub id: String,
+    /// Its ACL as the caller read it.
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub record: Episode,
+}
+
+/// Whether one of `commits` wrote, among episode `rows`, one of `episodes` or a version of a document one of them is a
+/// version of.
+fn written_by(rows: &[RecordBatch], commits: &HashSet<&str>, episodes: &[Episode]) -> bool {
+    let ids: HashSet<&str> = episodes.iter().map(|e| e.episode_id.as_str()).collect();
+    let docs: HashSet<&str> = (episodes.iter())
+        .filter_map(|e| e.document.as_deref())
+        .collect();
+    rows.iter().any(|b| {
+        let (Some(commit), Some(id)) = (text(b, "commit_id"), text(b, "episode_id")) else {
+            return false;
+        };
+        let doc = text(b, "document");
+        (0..b.num_rows()).any(|i| {
+            commits.contains(commit.value(i))
+                && (ids.contains(id.value(i))
+                    || doc.is_some_and(|d| !d.is_null(i) && docs.contains(d.value(i))))
+        })
+    })
+}
 
 /// The deletes of a source `of` names among retraction `rows`: source and commit.
 fn deletes_in(rows: &[RecordBatch], of: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
